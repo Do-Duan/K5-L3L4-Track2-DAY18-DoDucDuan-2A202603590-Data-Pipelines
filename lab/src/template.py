@@ -199,8 +199,55 @@ def consume_batch_with_sink(
         6. Return number of processed messages.
     """
     # TODO 4: Replace placeholder with at-least-once consumer loop.
-    _ = (broker, topic, group_id, sink, crash_after_n)
-    return 0
+    messages = broker.poll_ordered_by_lsn(topic, group_id)
+    processed = 0
+    max_offset_by_partition: Dict[int, int] = {}
+
+    for msg in messages:
+        prev = max_offset_by_partition.get(msg.partition, -1)
+        max_offset_by_partition[msg.partition] = max(prev, msg.offset)
+
+        if msg.value is not None:  # tombstone (value=None): không gọi sink
+            op = msg.value["op"]
+            lsn = int(msg.value["lsn"])
+            after = msg.value.get("after") or {}
+            if sink.mode == "merge":
+                if op in ("c", "u", "r"):
+                    sink.upsert_shipment(
+                        shipment_id=after["shipment_id"],
+                        depot_id=after["depot_id"],
+                        cod_amount_vnd=int(after["cod_amount_vnd"]),
+                        status=after["status"],
+                        lsn=lsn,
+                    )
+                elif op == "d":
+                    before = msg.value.get("before") or {}
+                    shipment_id = before.get("shipment_id", msg.key)
+                    sink.delete_shipment(shipment_id, lsn)
+            else:  # append
+                if op in ("c", "u", "r"):
+                    sink.append_shipment(
+                        shipment_id=after["shipment_id"],
+                        depot_id=after["depot_id"],
+                        cod_amount_vnd=int(after["cod_amount_vnd"]),
+                        status=after["status"],
+                        lsn=lsn,
+                    )
+                # op == "d": append sink không xóa được dòng cũ -> bỏ qua
+
+        processed += 1
+
+        # Crash SAU khi đã ghi sink nhưng TRƯỚC khi commit offset (không dùng finally).
+        if crash_after_n is not None and processed == crash_after_n:
+            raise SimulatedCrashError(
+                f"Simulated consumer crash after {processed} messages (offsets not committed)"
+            )
+
+    # At-least-once: chỉ commit offset khi cả batch đã ghi vào sink thành công.
+    for partition, highest_offset in max_offset_by_partition.items():
+        broker.commit_offset(topic, group_id, partition, highest_offset + 1)
+
+    return processed
 
 
 def run_crash_and_replay_proof(
@@ -232,23 +279,75 @@ def run_crash_and_replay_proof(
         - replay_extra_rows: int (append_count - append_baseline_count)
     """
     # TODO 5: Implement Golden Run vs. Merge Crash-Replay vs. Append Crash-Replay.
-    _ = (events_path, crash_after_n)
+    if events_path is None:
+        events_path = RAW_DATA_DIR / "logix_cod_events.jsonl"
+    topic = "logix.public.cod_shipments"
+    raw_events = [
+        json.loads(line)
+        for line in Path(events_path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    def _fresh_broker() -> LocalKafkaBroker:
+        broker = LocalKafkaBroker()
+        broker.create_topic(topic, num_partitions=6)
+        for evt in raw_events:
+            broker.produce(topic, key=evt["key"], value=evt["value"])
+        return broker
+
+    def _run(mode: str, crash_n: Optional[int], group_id: str) -> CodSinkTable:
+        broker = _fresh_broker()
+        sink = CodSinkTable(mode=mode)
+        if crash_n is None:
+            consume_batch_with_sink(broker, topic, group_id, sink, crash_after_n=None)
+        else:
+            try:
+                consume_batch_with_sink(broker, topic, group_id, sink, crash_after_n=crash_n)
+            except SimulatedCrashError:
+                # Consumer khởi động lại: offset chưa commit -> replay từ đầu (offset 0).
+                consume_batch_with_sink(broker, topic, group_id, sink, crash_after_n=None)
+        return sink
+
+    golden = _run("merge", None, "golden-grp")                       # 1. merge, không crash
+    merge = _run("merge", crash_after_n, "merge-replay-grp")         # 2. merge, crash + replay
+    append_base = _run("append", None, "append-baseline-grp")        # 3. append, không crash
+    append = _run("append", crash_after_n, "append-replay-grp")      # 4. append, crash + replay
+
+    golden_count, golden_total, golden_sha = (
+        golden.row_count(), golden.total_cod_vnd(), golden.sha256_checksum()
+    )
+    merge_count, merge_total, merge_sha = (
+        merge.row_count(), merge.total_cod_vnd(), merge.sha256_checksum()
+    )
+    append_count, append_total, append_sha = (
+        append.row_count(), append.total_cod_vnd(), append.sha256_checksum()
+    )
+    base_count, base_total, base_sha = (
+        append_base.row_count(), append_base.total_cod_vnd(), append_base.sha256_checksum()
+    )
+
     return {
-        "golden_count": 0,
-        "golden_total_cod_vnd": 0,
-        "golden_sha256": "",
-        "merge_count": 0,
-        "merge_total_cod_vnd": 0,
-        "merge_sha256": "",
-        "merge_matches_golden": False,
-        "append_count": 0,
-        "append_total_cod_vnd": 0,
-        "append_sha256": "",
-        "append_corrupted": False,
-        "append_baseline_count": 0,
-        "append_baseline_total_cod_vnd": 0,
-        "append_baseline_sha256": "",
-        "replay_extra_rows": 0,
+        "golden_count": golden_count,
+        "golden_total_cod_vnd": golden_total,
+        "golden_sha256": golden_sha,
+        "merge_count": merge_count,
+        "merge_total_cod_vnd": merge_total,
+        "merge_sha256": merge_sha,
+        "merge_matches_golden": (
+            merge_count == golden_count and merge_total == golden_total and merge_sha == golden_sha
+        ),
+        "append_count": append_count,
+        "append_total_cod_vnd": append_total,
+        "append_sha256": append_sha,
+        "append_corrupted": (
+            append_count != golden_count
+            or append_total != golden_total
+            or append_sha != golden_sha
+        ),
+        "append_baseline_count": base_count,
+        "append_baseline_total_cod_vnd": base_total,
+        "append_baseline_sha256": base_sha,
+        "replay_extra_rows": append_count - base_count,
     }
 
 
